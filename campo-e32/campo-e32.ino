@@ -14,6 +14,7 @@ const int DHT_PIN = 4; // temp sensor
 
 const unsigned long SENSOR_PUBLISH_MS = 5000;   // how often temp/humidity go to MQTT
 const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect attempts
+const char *MQTT_DEFAULT_BASE = "lab/gareth/campo";  // topic prefix unless overridden with mqtt:base
 
 bool state[NUM_RELAYS] = {false, false, false, false};
 bool relayDirty[NUM_RELAYS] = {false, false, false, false};  // state changed, not yet published
@@ -31,7 +32,7 @@ String mqttHost;
 uint16_t mqttPort = 1883;
 String mqttUser;
 String mqttPass;
-String mqttBase;     // topic prefix, default campo/<deviceId>
+String mqttBase;     // topic prefix, default MQTT_DEFAULT_BASE
 
 void help();
 void handleCommand(String cmd);
@@ -126,7 +127,7 @@ void handleWifiCommand(const String &raw) {
 //   sensor/temperature     deg C (retained)
 //   sensor/humidity        % (retained)
 
-String defaultMqttBase() { return "campo/" + deviceId; }
+String defaultMqttBase() { return MQTT_DEFAULT_BASE; }
 
 void loadMqttConfig() {
   prefs.begin("mqtt", true);
