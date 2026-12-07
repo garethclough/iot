@@ -12,7 +12,7 @@ const int DEAD_TIME_MS = 100;         // pause so contacts open before the other
 
 const int DHT_PIN = 4; // temp sensor
 
-const unsigned long SENSOR_PUBLISH_MS = 60000;  // how often temp/humidity go to MQTT
+const unsigned long SENSOR_PUBLISH_MS = 5000;   // how often temp/humidity go to MQTT
 const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect attempts
 
 bool state[NUM_RELAYS] = {false, false, false, false};
