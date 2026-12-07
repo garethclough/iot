@@ -1,6 +1,7 @@
 #include <DHT.h>
 #include <WiFi.h>
 #include <Preferences.h>
+#include <PubSubClient.h>
 
 const int relays[4] = {23, 22, 21, 19};
 const int NUM_RELAYS = sizeof(relays) / sizeof(relays[0]);
@@ -11,7 +12,11 @@ const int DEAD_TIME_MS = 100;         // pause so contacts open before the other
 
 const int DHT_PIN = 4; // temp sensor
 
+const unsigned long SENSOR_PUBLISH_MS = 60000;  // how often temp/humidity go to MQTT
+const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect attempts
+
 bool state[NUM_RELAYS] = {false, false, false, false};
+bool relayDirty[NUM_RELAYS] = {false, false, false, false};  // state changed, not yet published
 
 DHT dht(DHT_PIN, DHT11);
 
@@ -19,7 +24,19 @@ Preferences prefs;
 String wifiSsid;
 String wifiPass;
 
+WiFiClient netClient;
+PubSubClient mqtt(netClient);
+String deviceId;     // campo-xxxxxx from the MAC address
+String mqttHost;
+uint16_t mqttPort = 1883;
+String mqttUser;
+String mqttPass;
+String mqttBase;     // topic prefix, default campo/<deviceId>
+
 void help();
+void handleCommand(String cmd);
+
+// ---------- WiFi ----------
 
 void loadWifiConfig() {
   prefs.begin("wifi", true);
@@ -100,28 +117,202 @@ void handleWifiCommand(const String &raw) {
   }
 }
 
-void readTempSensor() {
-  float t = dht.readTemperature();   // °C
-  float h = dht.readHumidity();      // %
-  if (isnan(t) || isnan(h)) {
-    Serial.println("DHT11 read failed");
+// ---------- MQTT ----------
+// Topics (under mqttBase):
+//   status                 online / offline (retained, offline is the last will)
+//   relay/<1-4>/set        send on / off
+//   relay/all/set          send off
+//   relay/<1-4>/state      on / off (retained)
+//   sensor/temperature     deg C (retained)
+//   sensor/humidity        % (retained)
+
+String defaultMqttBase() { return "campo/" + deviceId; }
+
+void loadMqttConfig() {
+  prefs.begin("mqtt", true);
+  mqttHost = prefs.getString("host", "");
+  mqttPort = prefs.getUShort("port", 1883);
+  mqttUser = prefs.getString("user", "");
+  mqttPass = prefs.getString("pass", "");
+  mqttBase = prefs.getString("base", "");
+  prefs.end();
+  if (mqttBase.isEmpty()) mqttBase = defaultMqttBase();
+}
+
+void saveMqttConfig() {
+  prefs.begin("mqtt", false);
+  prefs.putString("host", mqttHost);
+  prefs.putUShort("port", mqttPort);
+  prefs.putString("user", mqttUser);
+  prefs.putString("pass", mqttPass);
+  prefs.putString("base", mqttBase == defaultMqttBase() ? "" : mqttBase);
+  prefs.end();
+}
+
+String topic(const char *suffix) { return mqttBase + "/" + suffix; }
+
+void mqttPublish(const String &t, const String &payload, bool retain = true) {
+  if (mqtt.connected()) mqtt.publish(t.c_str(), payload.c_str(), retain);
+}
+
+// Forget the current connection so new settings are used on the next attempt
+void mqttReset() {
+  if (mqtt.connected()) {
+    mqttPublish(topic("status"), "offline");
+    mqtt.disconnect();
+  }
+  mqtt.setServer(mqttHost.c_str(), mqttPort);
+}
+
+void mqttCallback(char *rawTopic, byte *payload, unsigned int len) {
+  String t(rawTopic);
+  String msg;
+  for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
+  msg.trim();
+  msg.toLowerCase();
+
+  // expect <base>/relay/<target>/set
+  String prefix = mqttBase + "/relay/";
+  if (!t.startsWith(prefix) || !t.endsWith("/set")) return;
+  String target = t.substring(prefix.length(), t.length() - 4);
+  Serial.printf("MQTT %s: %s\n", t.c_str(), msg.c_str());
+  handleCommand("relay:" + target + ":" + msg);
+}
+
+void mqttConnect() {
+  static unsigned long lastAttempt = 0;
+  if (mqttHost.isEmpty() || WiFi.status() != WL_CONNECTED || mqtt.connected()) return;
+  if (lastAttempt != 0 && millis() - lastAttempt < MQTT_RETRY_MS) return;
+  lastAttempt = millis();
+
+  Serial.printf("MQTT connecting to %s:%u...\n", mqttHost.c_str(), mqttPort);
+  String willTopic = topic("status");
+  bool ok = mqttUser.isEmpty()
+    ? mqtt.connect(deviceId.c_str(), willTopic.c_str(), 0, true, "offline")
+    : mqtt.connect(deviceId.c_str(), mqttUser.c_str(), mqttPass.c_str(),
+                   willTopic.c_str(), 0, true, "offline");
+  if (!ok) {
+    Serial.printf("MQTT connect failed (state %d), retrying\n", mqtt.state());
     return;
   }
+
+  Serial.printf("MQTT connected, topics under %s/\n", mqttBase.c_str());
+  mqttPublish(willTopic, "online");
+  mqtt.subscribe(topic("relay/+/set").c_str());
+  for (int i = 0; i < NUM_RELAYS; i++) relayDirty[i] = true;  // publish current states
+}
+
+void mqttPublishRelays() {
+  if (!mqtt.connected()) return;
+  for (int i = 0; i < NUM_RELAYS; i++) {
+    if (!relayDirty[i]) continue;
+    String t = mqttBase + "/relay/" + relayLabels[i] + "/state";
+    mqttPublish(t, state[i] ? "on" : "off");
+    relayDirty[i] = false;
+  }
+}
+
+void mqttStatus() {
+  Serial.printf("MQTT broker: %s:%u\n", mqttHost.isEmpty() ? "(not set)" : mqttHost.c_str(), mqttPort);
+  Serial.printf("MQTT user: %s\n", mqttUser.isEmpty() ? "(none)" : mqttUser.c_str());
+  Serial.printf("MQTT password: %s\n", mqttPass.isEmpty() ? "(not set)" : "(set)");
+  Serial.printf("MQTT topic base: %s\n", mqttBase.c_str());
+  Serial.printf("MQTT client id: %s\n", deviceId.c_str());
+  Serial.printf("MQTT %s\n", mqtt.connected() ? "connected" : "not connected");
+}
+
+// raw = trimmed command with original case preserved
+void handleMqttCommand(const String &raw) {
+  String lower = raw;
+  lower.toLowerCase();
+
+  if (lower.startsWith("mqtt:host:")) {
+    mqttHost = raw.substring(10);
+    saveMqttConfig();
+    mqttReset();
+    Serial.printf("MQTT host saved: %s\n", mqttHost.c_str());
+  } else if (lower.startsWith("mqtt:port:")) {
+    long p = raw.substring(10).toInt();
+    if (p < 1 || p > 65535) { Serial.println("Port must be 1-65535"); return; }
+    mqttPort = p;
+    saveMqttConfig();
+    mqttReset();
+    Serial.printf("MQTT port saved: %u\n", mqttPort);
+  } else if (lower.startsWith("mqtt:user:")) {
+    mqttUser = raw.substring(10);
+    saveMqttConfig();
+    mqttReset();
+    Serial.println("MQTT user saved");
+  } else if (lower.startsWith("mqtt:pass:")) {
+    mqttPass = raw.substring(10);
+    saveMqttConfig();
+    mqttReset();
+    Serial.println("MQTT password saved");
+  } else if (lower.startsWith("mqtt:base:")) {
+    String b = raw.substring(10);
+    while (b.endsWith("/")) b.remove(b.length() - 1);
+    mqttReset();   // publishes offline on the old base before switching
+    mqttBase = b.isEmpty() ? defaultMqttBase() : b;
+    saveMqttConfig();
+    Serial.printf("MQTT topic base: %s\n", mqttBase.c_str());
+  } else if (lower == "mqtt:status") {
+    mqttStatus();
+  } else if (lower == "mqtt:clear") {
+    mqttHost = mqttUser = mqttPass = "";
+    mqttPort = 1883;
+    mqttReset();
+    mqttBase = defaultMqttBase();
+    saveMqttConfig();
+    Serial.println("MQTT settings cleared");
+  } else {
+    help();
+  }
+}
+
+// ---------- Sensor ----------
+
+bool readDht(float &t, float &h) {
+  t = dht.readTemperature();   // °C
+  h = dht.readHumidity();      // %
+  return !isnan(t) && !isnan(h);
+}
+
+void readTempSensor() {
+  float t, h;
+  if (!readDht(t, h)) { Serial.println("DHT11 read failed"); return; }
   Serial.printf("Temp: %.1f C  Humidity: %.0f %%\n", t, h);
 }
 
-void rawRelayOn(int index)  { 
-  int pin = relays[index];
-  pinMode(pin, OUTPUT); 
-  digitalWrite(pin, LOW); 
-  state[index] = true;
+void publishSensor() {
+  static unsigned long last = 0;
+  static bool wasConnected = false;
+  bool connected = mqtt.connected();
+  bool justConnected = connected && !wasConnected;
+  wasConnected = connected;
+  if (!connected) return;
+  if (!justConnected && millis() - last < SENSOR_PUBLISH_MS) return;
+  last = millis();
 
+  float t, h;
+  if (!readDht(t, h)) { Serial.println("DHT11 read failed"); return; }
+  mqttPublish(topic("sensor/temperature"), String(t, 1));
+  mqttPublish(topic("sensor/humidity"), String(h, 0));
 }
-void rawRelayOff(int index) { 
-  int pin = relays[index];
-  pinMode(pin, INPUT); 
-  state[index] = false;
 
+// ---------- Relays ----------
+
+void rawRelayOn(int index)  {
+  int pin = relays[index];
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, LOW);
+  state[index] = true;
+  relayDirty[index] = true;
+}
+void rawRelayOff(int index) {
+  int pin = relays[index];
+  pinMode(pin, INPUT);
+  state[index] = false;
+  relayDirty[index] = true;
 }
 void allOff() { for (int i = 0; i < NUM_RELAYS; i++) rawRelayOff(i); }
 
@@ -141,6 +332,8 @@ void setRelay(int i, bool on) {
   rawRelayOn(i);
 }
 
+// ---------- Commands ----------
+
 void help() {
   Serial.println("Commands:");
   Serial.println("  relay:<1-4>:on");
@@ -152,12 +345,23 @@ void help() {
   Serial.println("  wifi:connect");
   Serial.println("  wifi:status");
   Serial.println("  wifi:clear");
+  Serial.println("  mqtt:host:<broker address>");
+  Serial.println("  mqtt:port:<port>          (default 1883)");
+  Serial.println("  mqtt:user:<username>");
+  Serial.println("  mqtt:pass:<password>");
+  Serial.println("  mqtt:base:<topic prefix>  (empty = default)");
+  Serial.println("  mqtt:status");
+  Serial.println("  mqtt:clear");
 }
 
 void handleCommand(String cmd) {
   cmd.trim();
   if (cmd.length() >= 5 && cmd.substring(0, 5).equalsIgnoreCase("wifi:")) {
     handleWifiCommand(cmd);
+    return;
+  }
+  if (cmd.length() >= 5 && cmd.substring(0, 5).equalsIgnoreCase("mqtt:")) {
+    handleMqttCommand(cmd);
     return;
   }
   cmd.toLowerCase();
@@ -193,8 +397,19 @@ void setup() {
   allOff();
   Serial.begin(115200);
   delay(500);
+  dht.begin();
+
+  uint64_t mac = ESP.getEfuseMac();   // factory MAC, valid before WiFi starts
+  char id[16];
+  snprintf(id, sizeof(id), "campo-%02x%02x%02x",
+           (uint8_t)(mac >> 24), (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
+  deviceId = id;
+
   help();
   loadWifiConfig();
+  loadMqttConfig();
+  mqtt.setServer(mqttHost.c_str(), mqttPort);
+  mqtt.setCallback(mqttCallback);
   if (!wifiSsid.isEmpty()) wifiConnect();
 }
 
@@ -206,4 +421,8 @@ void serialEvent() {
 
 void loop() {
   wifiMonitor();
-} 
+  mqttConnect();
+  mqtt.loop();
+  mqttPublishRelays();
+  publishSensor();
+}
