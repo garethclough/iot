@@ -12,12 +12,35 @@ const int DEAD_TIME_MS = 100;         // pause so contacts open before the other
 
 const int DHT_PIN = 4; // temp sensor
 
+const int HALL_PIN = 18;                    // HW-477 hall sensor output
+const bool HALL_ACTIVE_LOW = true;          // A3144 pulls output LOW when a magnet is near
+const unsigned long HALL_DEBOUNCE_MS = 50;  // reading must be stable this long to count
+
+const unsigned long SENSOR_READ_MS = 2000;      // how often the DHT11 is read (its minimum interval)
 const unsigned long SENSOR_PUBLISH_MS = 5000;   // how often temp/humidity go to MQTT
+const float TEMP_LIMIT_DEFAULT = 40.0;          // deg C: all relays OFF at or above this
+const float TEMP_HYSTERESIS = 2.0;              // must cool this far below the limit before relays can go on again
+const int SENSOR_FAIL_LIMIT = 3;                // failed reads in a row before the sensor counts as faulty
 const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect attempts
 const char *MQTT_DEFAULT_BASE = "lab/gareth/campo";  // topic prefix unless overridden with mqtt:base
 
 bool state[NUM_RELAYS] = {false, false, false, false};
-bool relayDirty[NUM_RELAYS] = {false, false, false, false};  // state changed, not yet published
+bool relayNeedsPublish[NUM_RELAYS] = {false, false, false, false};  // state changed, not yet published
+
+bool magnetPresent = false;      // debounced hall sensor state
+bool magnetNeedsPublish = true;         // changed, not yet published
+bool hallLastRaw = false;
+unsigned long hallChangedAt = 0;
+
+float lastTemp = NAN;            // latest good DHT11 reading
+float lastHumidity = NAN;
+float tempLimit = TEMP_LIMIT_DEFAULT;
+bool overTemp = false;           // true while the temperature cut-off is active
+bool tempLimitNeedsPublish = true;
+bool overTempNeedsPublish = true;
+bool sensorFault = true;         // relays locked off until the first good reading
+int sensorFailCount = 0;
+bool sensorFaultNeedsPublish = true;
 
 DHT dht(DHT_PIN, DHT11);
 
@@ -126,6 +149,11 @@ void handleWifiCommand(const String &raw) {
 //   relay/<1-4>/state      on / off (retained)
 //   sensor/temperature     deg C (retained)
 //   sensor/humidity        % (retained)
+//   sensor/magnet          present / absent (retained, on change)
+//   config/temp_limit/set  send a temperature in deg C
+//   config/temp_limit      current limit (retained)
+//   alarm/overtemp         on / off (retained): on = relays forced OFF by temperature
+//   alarm/sensor_fault     on / off (retained): on = temp sensor not responding, relays forced OFF
 
 String defaultMqttBase() { return MQTT_DEFAULT_BASE; }
 
@@ -172,6 +200,12 @@ void mqttCallback(char *rawTopic, byte *payload, unsigned int len) {
   msg.trim();
   msg.toLowerCase();
 
+  if (t == topic("config/temp_limit/set")) {
+    Serial.printf("MQTT %s: %s\n", t.c_str(), msg.c_str());
+    handleCommand("sensor:temp:limit:" + msg);
+    return;
+  }
+
   // expect <base>/relay/<target>/set
   String prefix = mqttBase + "/relay/";
   if (!t.startsWith(prefix) || !t.endsWith("/set")) return;
@@ -200,16 +234,21 @@ void mqttConnect() {
   Serial.printf("MQTT connected, topics under %s/\n", mqttBase.c_str());
   mqttPublish(willTopic, "online");
   mqtt.subscribe(topic("relay/+/set").c_str());
-  for (int i = 0; i < NUM_RELAYS; i++) relayDirty[i] = true;  // publish current states
+  mqtt.subscribe(topic("config/temp_limit/set").c_str());
+  for (int i = 0; i < NUM_RELAYS; i++) relayNeedsPublish[i] = true;  // publish current states
+  magnetNeedsPublish = true;
+  tempLimitNeedsPublish = true;
+  overTempNeedsPublish = true;
+  sensorFaultNeedsPublish = true;
 }
 
 void mqttPublishRelays() {
   if (!mqtt.connected()) return;
   for (int i = 0; i < NUM_RELAYS; i++) {
-    if (!relayDirty[i]) continue;
+    if (!relayNeedsPublish[i]) continue;
     String t = mqttBase + "/relay/" + relayLabels[i] + "/state";
     mqttPublish(t, state[i] ? "on" : "off");
-    relayDirty[i] = false;
+    relayNeedsPublish[i] = false;
   }
 }
 
@@ -282,6 +321,70 @@ void readTempSensor() {
   float t, h;
   if (!readDht(t, h)) { Serial.println("DHT11 read failed"); return; }
   Serial.printf("Temp: %.1f C  Humidity: %.0f %%\n", t, h);
+  Serial.printf("Temp limit: %.1f C%s\n", tempLimit, overTemp ? "  (OVER TEMPERATURE, relays locked off)" : "");
+}
+
+void loadSafetyConfig() {
+  prefs.begin("safety", true);
+  tempLimit = prefs.getFloat("templimit", TEMP_LIMIT_DEFAULT);
+  prefs.end();
+}
+
+void saveSafetyConfig() {
+  prefs.begin("safety", false);
+  prefs.putFloat("templimit", tempLimit);
+  prefs.end();
+}
+
+void allOff();
+
+// Turn everything off at the limit; allow relays again once cooled below limit - hysteresis
+void checkTemperature(float t) {
+  if (!overTemp && t >= tempLimit) {
+    overTemp = true;
+    overTempNeedsPublish = true;
+    allOff();
+    Serial.printf("TEMPERATURE WARNING: %.1f C >= limit %.1f C, all relays OFF\n", t, tempLimit);
+  } else if (overTemp && t < tempLimit - TEMP_HYSTERESIS) {
+    overTemp = false;
+    overTempNeedsPublish = true;
+    Serial.printf("Temperature back to %.1f C, relays can be switched on again\n", t);
+  }
+}
+
+// Read the DHT11 regardless of MQTT so the temperature cut-off always works (called from loop)
+void sensorMonitor() {
+  static unsigned long lastRead = 0;
+  static bool firstRead = true;
+  if (!firstRead && millis() - lastRead < SENSOR_READ_MS) return;
+  firstRead = false;
+  lastRead = millis();
+
+  float t, h;
+  if (!readDht(t, h)) {
+    // Without readings the temperature cut-off can't work, so fail safe
+    if (sensorFailCount < SENSOR_FAIL_LIMIT) {
+      sensorFailCount++;
+      Serial.println("DHT11 read failed");
+      if (sensorFailCount == SENSOR_FAIL_LIMIT) {
+        allOff();
+        sensorFault = true;
+        sensorFaultNeedsPublish = true;
+        lastTemp = lastHumidity = NAN;
+        Serial.println("TEMPERATURE SENSOR FAULT: all relays OFF until it responds");
+      }
+    }
+    return;
+  }
+  sensorFailCount = 0;
+  if (sensorFault) {
+    sensorFault = false;
+    sensorFaultNeedsPublish = true;
+    Serial.println("Temperature sensor OK");
+  }
+  lastTemp = t;
+  lastHumidity = h;
+  checkTemperature(t);
 }
 
 void publishSensor() {
@@ -291,13 +394,63 @@ void publishSensor() {
   bool justConnected = connected && !wasConnected;
   wasConnected = connected;
   if (!connected) return;
-  if (!justConnected && millis() - last < SENSOR_PUBLISH_MS) return;
-  last = millis();
 
-  float t, h;
-  if (!readDht(t, h)) { Serial.println("DHT11 read failed"); return; }
-  mqttPublish(topic("sensor/temperature"), String(t, 1));
-  mqttPublish(topic("sensor/humidity"), String(h, 0));
+  if (tempLimitNeedsPublish) {
+    mqttPublish(topic("config/temp_limit"), String(tempLimit, 1));
+    tempLimitNeedsPublish = false;
+  }
+  if (overTempNeedsPublish) {
+    mqttPublish(topic("alarm/overtemp"), overTemp ? "on" : "off");
+    overTempNeedsPublish = false;
+  }
+  if (sensorFaultNeedsPublish) {
+    mqttPublish(topic("alarm/sensor_fault"), sensorFault ? "on" : "off");
+    sensorFaultNeedsPublish = false;
+  }
+
+  if (!justConnected && millis() - last < SENSOR_PUBLISH_MS) return;
+  if (isnan(lastTemp)) return;
+  last = millis();
+  mqttPublish(topic("sensor/temperature"), String(lastTemp, 1));
+  mqttPublish(topic("sensor/humidity"), String(lastHumidity, 0));
+}
+
+// value = text after "sensor:temp:limit:"
+void setTempLimit(const String &value) {
+  char *end;
+  float v = strtof(value.c_str(), &end);
+  if (value.isEmpty() || *end != '\0') { Serial.println("Temp limit must be a number"); return; }
+  if (v < 0 || v > 100) { Serial.println("Temp limit must be 0-100 C"); return; }
+  tempLimit = v;
+  saveSafetyConfig();
+  tempLimitNeedsPublish = true;
+  Serial.printf("Temp limit set to %.1f C\n", tempLimit);
+  if (!isnan(lastTemp)) checkTemperature(lastTemp);   // apply straight away
+}
+
+bool readHallRaw() {
+  bool low = digitalRead(HALL_PIN) == LOW;
+  return HALL_ACTIVE_LOW ? low : !low;
+}
+
+// Debounce the hall sensor and report changes (called from loop)
+void hallMonitor() {
+  bool raw = readHallRaw();
+  if (raw != hallLastRaw) {
+    hallLastRaw = raw;
+    hallChangedAt = millis();
+  }
+  if (raw != magnetPresent && millis() - hallChangedAt >= HALL_DEBOUNCE_MS) {
+    magnetPresent = raw;
+    magnetNeedsPublish = true;
+    Serial.printf("Magnet %s\n", magnetPresent ? "present" : "absent");
+  }
+}
+
+void mqttPublishMagnet() {
+  if (!magnetNeedsPublish || !mqtt.connected()) return;
+  mqttPublish(topic("sensor/magnet"), magnetPresent ? "present" : "absent");
+  magnetNeedsPublish = false;
 }
 
 // ---------- Relays ----------
@@ -307,13 +460,13 @@ void rawRelayOn(int index)  {
   pinMode(pin, OUTPUT);
   digitalWrite(pin, LOW);
   state[index] = true;
-  relayDirty[index] = true;
+  relayNeedsPublish[index] = true;
 }
 void rawRelayOff(int index) {
   int pin = relays[index];
   pinMode(pin, INPUT);
   state[index] = false;
-  relayDirty[index] = true;
+  relayNeedsPublish[index] = true;
 }
 void allOff() { for (int i = 0; i < NUM_RELAYS; i++) rawRelayOff(i); }
 
@@ -341,6 +494,9 @@ void help() {
   Serial.println("  relay:<1-4>:off");
   Serial.println("  relay:all:off");
   Serial.println("  sensor:temp:read");
+  Serial.println("  sensor:temp:limit         (show)");
+  Serial.println("  sensor:temp:limit:<deg C> (default 40)");
+  Serial.println("  sensor:hall:read");
   Serial.println("  wifi:ssid:<network name>");
   Serial.println("  wifi:pass:<password>");
   Serial.println("  wifi:connect");
@@ -368,6 +524,15 @@ void handleCommand(String cmd) {
   cmd.toLowerCase();
 
   if (cmd == "sensor:temp:read") { readTempSensor(); return; }
+  if (cmd == "sensor:temp:limit") {
+    Serial.printf("Temp limit: %.1f C%s\n", tempLimit, overTemp ? "  (OVER TEMPERATURE, relays locked off)" : "");
+    return;
+  }
+  if (cmd.startsWith("sensor:temp:limit:")) { setTempLimit(cmd.substring(18)); return; }
+  if (cmd == "sensor:hall:read") {
+    Serial.printf("Magnet %s\n", magnetPresent ? "present" : "absent");
+    return;
+  }
 
   // expect relay:<target>:<action>
   int a = cmd.indexOf(':');
@@ -390,6 +555,14 @@ void handleCommand(String cmd) {
 
   int n = target.toInt() - 1;
   if (n < 0 || n >= NUM_RELAYS) { Serial.println("Relay must be 1-4"); return; }
+  if (on && overTemp) {
+    Serial.printf("Relay %c refused: over temperature (limit %.1f C)\n", relayLabels[n], tempLimit);
+    return;
+  }
+  if (on && sensorFault) {
+    Serial.printf("Relay %c refused: temperature sensor not responding\n", relayLabels[n]);
+    return;
+  }
   setRelay(n, on);
   Serial.printf("Relay %c %s\n", relayLabels[n], on ? "ON" : "OFF");
 }
@@ -400,6 +573,11 @@ void setup() {
   delay(500);
   dht.begin();
 
+  // No internal pull-up: with the 15k series resistor it would form a divider and hold
+  // the pin near 1 V when the sensor pulls LOW. The module has its own pull-up.
+  pinMode(HALL_PIN, INPUT);
+  magnetPresent = hallLastRaw = readHallRaw();
+
   uint64_t mac = ESP.getEfuseMac();   // factory MAC, valid before WiFi starts
   char id[16];
   snprintf(id, sizeof(id), "campo-%02x%02x%02x",
@@ -409,6 +587,7 @@ void setup() {
   help();
   loadWifiConfig();
   loadMqttConfig();
+  loadSafetyConfig();
   mqtt.setServer(mqttHost.c_str(), mqttPort);
   mqtt.setCallback(mqttCallback);
   if (!wifiSsid.isEmpty()) wifiConnect();
@@ -421,9 +600,12 @@ void serialEvent() {
 }
 
 void loop() {
+  sensorMonitor();
   wifiMonitor();
   mqttConnect();
   mqtt.loop();
   mqttPublishRelays();
+  hallMonitor();
+  mqttPublishMagnet();
   publishSensor();
 }
