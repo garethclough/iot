@@ -10,7 +10,37 @@ const int LCD_COLS = 16;
 const int LCD_ROWS = 2;
 
 const unsigned long MQTT_RETRY_MS = 5000;            // wait between MQTT connect attempts
-const char *MQTT_DEFAULT_BASE = "lab/gareth/panel";  // topic prefix unless overridden with mqtt:base
+
+// ---- MQTT topics ----
+#define LAB_USER                 "gareth"
+#define MQTT_DEFAULT_BASE        "lab/" LAB_USER "/panel"   // prefix for the topics below, unless changed with mqtt:base
+#define TOPIC_CMD                "lab/" LAB_USER "/cmd"     // button presses (full topic, not under the prefix)
+#define TOPIC_STATE              "lab/" LAB_USER "/estado"  // shown on LCD line 1 (full topic)
+#define TOPIC_ALARM              "lab/" LAB_USER "/alarma"  // shown on LCD line 2 (full topic)
+
+// Under the prefix:
+#define TOPIC_STATUS             "status"
+#define TOPIC_LCD_ALL            "lcd/#"
+#define TOPIC_LCD_SET            "lcd/set"
+#define TOPIC_LCD_LINE1_SET      "lcd/1/set"
+#define TOPIC_LCD_LINE2_SET      "lcd/2/set"
+#define TOPIC_LCD_CLEAR_SET      "lcd/clear/set"
+#define TOPIC_LCD_BACKLIGHT_SET  "lcd/backlight/set"
+
+// Push buttons: one leg to the GPIO, the diagonal leg to GND (internal pull-up, pressed = LOW)
+const int buttonPins[] = {25, 26, 27};   // buttons 1, 2, 3
+const char *buttonCmds[] = {             // sent to TOPIC_CMD when each button is pressed
+  "floor-0",
+  "floor-1",
+  "alarm-acknowledged",
+};
+const int NUM_BUTTONS = sizeof(buttonPins) / sizeof(buttonPins[0]);
+static_assert(sizeof(buttonCmds) / sizeof(buttonCmds[0]) == NUM_BUTTONS, "need one command per button");
+const unsigned long BUTTON_DEBOUNCE_MS = 30;   // reading must be stable this long to count
+
+bool buttonPressed[NUM_BUTTONS];    // debounced state
+bool buttonLastRaw[NUM_BUTTONS];
+unsigned long buttonChangedAt[NUM_BUTTONS];
 
 LiquidCrystal_I2C *lcd = nullptr;
 bool lcdHasUserText = false;     // once serial or MQTT has written to the screen, stop showing status messages
@@ -227,12 +257,15 @@ void lcdSetup() {
 }
 
 // ---------- MQTT ----------
-// Topics (under mqttBase):
-//   status                 online / offline (retained, offline is the last will)
-//   lcd/<1-2>/set          text for that line (cut to 16 chars)
-//   lcd/set                both lines, separated by a newline or |
-//   lcd/clear/set          any payload clears the screen
-//   lcd/backlight/set      on / off
+// Topics (names defined at the top of the file):
+//   TOPIC_STATUS             online / offline (retained, offline is the last will)
+//   TOPIC_LCD_LINE1/2_SET    text for that line (cut to 16 chars)
+//   TOPIC_LCD_SET            both lines, separated by a newline or |
+//   TOPIC_LCD_CLEAR_SET      any payload clears the screen
+//   TOPIC_LCD_BACKLIGHT_SET  on / off
+//   TOPIC_CMD                buttonCmds[n] on each button press (not retained)
+//   TOPIC_STATE              text shown on LCD line 1
+//   TOPIC_ALARM              text shown on LCD line 2
 
 void loadMqttConfig() {
   prefs.begin("mqtt", true);
@@ -264,7 +297,7 @@ void mqttPublish(const String &t, const String &payload, bool retain = true) {
 // Forget the current connection so new settings are used on the next attempt
 void mqttReset() {
   if (mqtt.connected()) {
-    mqttPublish(topic("status"), "offline");
+    mqttPublish(topic(TOPIC_STATUS), "offline");
     mqtt.disconnect();
   }
   mqtt.setServer(mqttHost.c_str(), mqttPort);
@@ -276,11 +309,13 @@ void mqttCallback(char *rawTopic, byte *payload, unsigned int len) {
   for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
   Serial.printf("MQTT %s: %s\n", t.c_str(), msg.c_str());
 
-  if (t == topic("lcd/set"))                lcdSetText(msg);
-  else if (t == topic("lcd/1/set"))         lcdSetLine(1, msg);
-  else if (t == topic("lcd/2/set"))         lcdSetLine(2, msg);
-  else if (t == topic("lcd/clear/set"))     lcdClear();
-  else if (t == topic("lcd/backlight/set")) lcdSetBacklight(msg);
+  if (t == TOPIC_STATE)                         lcdSetLine(1, msg);
+  else if (t == TOPIC_ALARM)                    lcdSetLine(2, msg);
+  else if (t == topic(TOPIC_LCD_SET))            lcdSetText(msg);
+  else if (t == topic(TOPIC_LCD_LINE1_SET))      lcdSetLine(1, msg);
+  else if (t == topic(TOPIC_LCD_LINE2_SET))      lcdSetLine(2, msg);
+  else if (t == topic(TOPIC_LCD_CLEAR_SET))      lcdClear();
+  else if (t == topic(TOPIC_LCD_BACKLIGHT_SET))  lcdSetBacklight(msg);
 }
 
 void mqttConnect() {
@@ -290,7 +325,7 @@ void mqttConnect() {
   lastAttempt = millis();
 
   Serial.printf("MQTT connecting to %s:%u...\n", mqttHost.c_str(), mqttPort);
-  String willTopic = topic("status");
+  String willTopic = topic(TOPIC_STATUS);
   bool ok = mqttUser.isEmpty()
     ? mqtt.connect(deviceId.c_str(), willTopic.c_str(), 0, true, "offline")
     : mqtt.connect(deviceId.c_str(), mqttUser.c_str(), mqttPass.c_str(),
@@ -303,7 +338,9 @@ void mqttConnect() {
   Serial.printf("MQTT connected, topics under %s/\n", mqttBase.c_str());
   lcdShowStatus("MQTT connected");
   mqttPublish(willTopic, "online");
-  mqtt.subscribe(topic("lcd/#").c_str());
+  mqtt.subscribe(topic(TOPIC_LCD_ALL).c_str());
+  mqtt.subscribe(TOPIC_STATE);
+  mqtt.subscribe(TOPIC_ALARM);
 }
 
 void mqttStatus() {
@@ -363,6 +400,32 @@ void handleMqttCommand(const String &raw) {
   }
 }
 
+// ---------- Buttons ----------
+
+void buttonsSetup() {
+  for (int i = 0; i < NUM_BUTTONS; i++) {
+    pinMode(buttonPins[i], INPUT_PULLUP);
+    buttonPressed[i] = buttonLastRaw[i] = digitalRead(buttonPins[i]) == LOW;
+    buttonChangedAt[i] = millis();
+  }
+}
+
+// Debounce each button and report presses and releases (called from loop)
+void buttonsMonitor() {
+  for (int i = 0; i < NUM_BUTTONS; i++) {
+    bool raw = digitalRead(buttonPins[i]) == LOW;
+    if (raw != buttonLastRaw[i]) {
+      buttonLastRaw[i] = raw;
+      buttonChangedAt[i] = millis();
+    }
+    if (raw != buttonPressed[i] && millis() - buttonChangedAt[i] >= BUTTON_DEBOUNCE_MS) {
+      buttonPressed[i] = raw;
+      Serial.printf("Button %d %s\n", i + 1, raw ? "pressed" : "released");
+      if (raw) mqttPublish(TOPIC_CMD, buttonCmds[i], false);
+    }
+  }
+}
+
 // ---------- Commands ----------
 
 void help() {
@@ -407,6 +470,7 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   lcdSetup();
+  buttonsSetup();
 
   uint64_t mac = ESP.getEfuseMac();   // factory MAC, valid before WiFi starts
   char id[16];
@@ -432,4 +496,5 @@ void loop() {
   wifiMonitor();
   mqttConnect();
   mqtt.loop();
+  buttonsMonitor();
 }
