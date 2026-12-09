@@ -26,11 +26,20 @@ const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect att
 #define LAB_USER                 "gareth"
 #define MQTT_DEFAULT_BASE        "lab/" LAB_USER "/campo"   // prefix for this board's topics, unless changed with mqtt:base
 #define TOPIC_ALARM              "lab/" LAB_USER "/alarma"  // shared alarm text, shown on the panel LCD (full topic)
+#define TOPIC_STATE              "lab/" LAB_USER "/estado"  // machine state, top line of the panel LCD (full topic)
 
-// Text sent to TOPIC_ALARM (max 16 chars to fit the panel LCD)
+// Text sent to TOPIC_STATE (max 16 chars to fit the panel LCD)
+#define STATE_TEXT_STOPPED       "Parado"
+#define STATE_TEXT_MOVING        "En movimiento"
+#define STATE_TEXT_ALARM         "Alarma"
+
+// Text sent to TOPIC_ALARM, the second LCD line (max 16 chars to fit the panel LCD)
 #define ALARM_TEXT_SENSOR_FAULT  "Fallo sensor T"
 #define ALARM_TEXT_OVERTEMP      "Temp alta %.1f°C"   // printf format, filled with the temperature
+#define ALARM_TEXT_STOPPED       "Planta %d  %.0f°C"  // printf format: floor, temperature in whole degrees (shown when Parado)
 #define ALARM_TEXT_CLEAR         "Sin alarma"
+
+#define FLOOR_DEFAULT            0                    // until floor detection exists
 
 bool state[NUM_RELAYS] = {false, false, false, false};
 bool relayNeedsPublish[NUM_RELAYS] = {false, false, false, false};  // state changed, not yet published
@@ -49,6 +58,10 @@ bool overTempNeedsPublish = true;
 bool sensorFault = true;         // relays locked off until the first good reading
 int sensorFailCount = 0;
 bool sensorFaultNeedsPublish = true;
+
+bool stateNeedsPublish = true;   // republish machine state (e.g. after reconnecting)
+bool line2NeedsPublish = true;   // republish the second LCD line (e.g. after reconnecting)
+int currentFloor = FLOOR_DEFAULT;
 
 DHT dht(DHT_PIN, DHT11);
 
@@ -164,7 +177,9 @@ void handleWifiCommand(const String &raw) {
 //   alarm/sensor_fault     on / off (retained): on = temp sensor not responding, relays forced OFF
 //
 // Not under mqttBase:
-//   TOPIC_ALARM            ALARM_TEXT_SENSOR_FAULT / ALARM_TEXT_OVERTEMP / ALARM_TEXT_CLEAR (retained)
+//   TOPIC_ALARM            second LCD line: ALARM_TEXT_SENSOR_FAULT / ALARM_TEXT_OVERTEMP /
+//                          ALARM_TEXT_STOPPED / ALARM_TEXT_CLEAR (retained, on change)
+//   TOPIC_STATE            STATE_TEXT_STOPPED / STATE_TEXT_MOVING / STATE_TEXT_ALARM (retained, on change)
 
 String defaultMqttBase() { return MQTT_DEFAULT_BASE; }
 
@@ -251,6 +266,8 @@ void mqttConnect() {
   tempLimitNeedsPublish = true;
   overTempNeedsPublish = true;
   sensorFaultNeedsPublish = true;
+  stateNeedsPublish = true;
+  line2NeedsPublish = true;
 }
 
 void mqttPublishRelays() {
@@ -398,15 +415,6 @@ void sensorMonitor() {
   checkTemperature(t);
 }
 
-// One line of alarm text for the panel. Sensor fault wins: without readings the temperature is unknown.
-void publishAlarmText() {
-  char text[32];
-  if (sensorFault)   snprintf(text, sizeof(text), "%s", ALARM_TEXT_SENSOR_FAULT);
-  else if (overTemp) snprintf(text, sizeof(text), ALARM_TEXT_OVERTEMP, lastTemp);
-  else               snprintf(text, sizeof(text), "%s", ALARM_TEXT_CLEAR);
-  mqttPublish(TOPIC_ALARM, text);
-}
-
 void publishSensor() {
   static unsigned long last = 0;
   static bool wasConnected = false;
@@ -419,7 +427,6 @@ void publishSensor() {
     mqttPublish(topic("config/temp_limit"), String(tempLimit, 1));
     tempLimitNeedsPublish = false;
   }
-  bool alarmChanged = overTempNeedsPublish || sensorFaultNeedsPublish;
   if (overTempNeedsPublish) {
     mqttPublish(topic("alarm/overtemp"), overTemp ? "on" : "off");
     overTempNeedsPublish = false;
@@ -428,7 +435,6 @@ void publishSensor() {
     mqttPublish(topic("alarm/sensor_fault"), sensorFault ? "on" : "off");
     sensorFaultNeedsPublish = false;
   }
-  if (alarmChanged) publishAlarmText();
 
   if (!justConnected && millis() - last < SENSOR_PUBLISH_MS) return;
   if (isnan(lastTemp)) return;
@@ -621,6 +627,51 @@ void serialEvent() {
   }
 }
 
+// Alarm beats everything; moving = UP or DOWN relay on (relays 3/4 only set the speed)
+const char *machineState() {
+  if (overTemp || sensorFault) return STATE_TEXT_ALARM;
+  if (state[0] || state[1])    return STATE_TEXT_MOVING;
+  return STATE_TEXT_STOPPED;
+}
+
+// Publish the machine state when it changes (called from loop)
+void mqttPublishState() {
+  static const char *last = nullptr;
+  const char *now = machineState();
+  if (now == last && !stateNeedsPublish) return;
+  if (!mqtt.connected()) return;
+  if (now != last) Serial.printf("State: %s\n", now);
+  mqttPublish(TOPIC_STATE, now);
+  last = now;
+  stateNeedsPublish = false;
+}
+
+// Second LCD line. Sensor fault wins (without readings the temperature is unknown),
+// then over temperature; when stopped show floor and temperature.
+String line2Text() {
+  char text[32];
+  if (sensorFault)
+    snprintf(text, sizeof(text), "%s", ALARM_TEXT_SENSOR_FAULT);
+  else if (overTemp)
+    snprintf(text, sizeof(text), ALARM_TEXT_OVERTEMP, lastTemp);
+  else if (machineState() == STATE_TEXT_STOPPED && !isnan(lastTemp))
+    snprintf(text, sizeof(text), ALARM_TEXT_STOPPED, currentFloor, lastTemp);
+  else
+    snprintf(text, sizeof(text), "%s", ALARM_TEXT_CLEAR);
+  return text;
+}
+
+// Publish the second LCD line when its text changes (called from loop)
+void mqttPublishLine2() {
+  static String last;
+  String now = line2Text();
+  if (now == last && !line2NeedsPublish) return;
+  if (!mqtt.connected()) return;
+  mqttPublish(TOPIC_ALARM, now);
+  last = now;
+  line2NeedsPublish = false;
+}
+
 void loop() {
   sensorMonitor();
   wifiMonitor();
@@ -630,4 +681,6 @@ void loop() {
   hallMonitor();
   mqttPublishMagnet();
   publishSensor();
+  mqttPublishState();
+  mqttPublishLine2();
 }
