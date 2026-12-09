@@ -15,8 +15,23 @@ const unsigned long MQTT_RETRY_MS = 5000;            // wait between MQTT connec
 #define LAB_USER                 "gareth"
 #define MQTT_DEFAULT_BASE        "lab/" LAB_USER "/panel"   // prefix for the topics below, unless changed with mqtt:base
 #define TOPIC_CMD                "lab/" LAB_USER "/cmd"     // button presses (full topic, not under the prefix)
-#define TOPIC_STATE              "lab/" LAB_USER "/estado"  // shown on LCD line 1 (full topic)
-#define TOPIC_ALARM              "lab/" LAB_USER "/alarma"  // shown on LCD line 2 (full topic)
+#define TOPIC_STATE              "lab/" LAB_USER "/estado"  // campo: parent of the state sub-topics below (full topic)
+#define TOPIC_STATE_ALL          TOPIC_STATE "/#"           // subscribe to all of them at once
+#define TOPIC_STATE_STATUS       TOPIC_STATE "/estado"      // status text, e.g. Parado
+#define TOPIC_STATE_FLOOR        TOPIC_STATE "/planta"      // floor number
+#define TOPIC_STATE_TEMP         TOPIC_STATE "/temperatura" // deg C, empty while unknown
+#define TOPIC_ALARM              "lab/" LAB_USER "/alarma"  // campo: alarm text, empty = no alarm (full topic)
+#define TOPIC_CAMPO_STATUS       "lab/" LAB_USER "/campo/status"  // online / offline (campo's last will)
+
+// Shown while the campo board is offline (max 16 chars)
+#define CAMPO_OFFLINE_LINE1      "Alarma"
+#define CAMPO_OFFLINE_LINE2      "Campo sin conex."
+
+// How the campo info is laid out on the LCD (max 16 chars per line)
+#define CAMPO_STATUS_STOPPED     "Parado"             // status value that shows floor + temp on line 2
+#define LINE2_STOPPED            "Planta %d  %.0f°C"  // printf format: floor, temperature in whole degrees
+#define LINE2_STOPPED_NO_TEMP    "Planta %d"          // when the temperature is unknown
+#define LINE2_NO_ALARM           "Sin alarma"         // moving, no alarm
 
 // Under the prefix:
 #define TOPIC_STATUS             "status"
@@ -44,6 +59,14 @@ unsigned long buttonChangedAt[NUM_BUTTONS];
 
 LiquidCrystal_I2C *lcd = nullptr;
 bool lcdHasUserText = false;     // once serial or MQTT has written to the screen, stop showing status messages
+
+// Latest campo info, rendered onto the LCD by lcdShowCampo()
+bool campoOffline = false;       // campo board's last will fired
+bool campoHasData = false;       // something received from campo yet
+String campoStatus;              // e.g. "Parado"
+int campoFloor = -1;             // -1 = unknown
+float campoTemp = NAN;           // NAN = unknown
+String campoAlarm;               // empty = no alarm
 
 Preferences prefs;
 String wifiSsid;
@@ -228,6 +251,33 @@ void lcdSetBacklight(String value) {
   else Serial.println("Backlight must be on or off");
 }
 
+// Build both LCD lines from the latest campo info (see the layout table in the MQTT section)
+void lcdShowCampo() {
+  if (!lcd) return;
+  if (!campoOffline && !campoHasData) return;   // nothing from campo yet: keep the startup messages
+
+  String line1, line2;
+  if (campoOffline) {
+    line1 = CAMPO_OFFLINE_LINE1;
+    line2 = CAMPO_OFFLINE_LINE2;
+  } else {
+    line1 = campoStatus;
+    char buf[32];
+    if (!campoAlarm.isEmpty()) {
+      line2 = campoAlarm;
+    } else if (campoStatus == CAMPO_STATUS_STOPPED) {
+      if (isnan(campoTemp)) snprintf(buf, sizeof(buf), LINE2_STOPPED_NO_TEMP, campoFloor);
+      else                  snprintf(buf, sizeof(buf), LINE2_STOPPED, campoFloor, campoTemp);
+      line2 = buf;
+    } else {
+      line2 = LINE2_NO_ALARM;
+    }
+  }
+  lcdWriteLine(0, line1);
+  lcdWriteLine(1, line2);
+  lcdHasUserText = true;
+}
+
 // raw = trimmed command with original case preserved (the text is shown as typed)
 void handleLcdCommand(const String &raw) {
   String lower = raw;
@@ -264,8 +314,14 @@ void lcdSetup() {
 //   TOPIC_LCD_CLEAR_SET      any payload clears the screen
 //   TOPIC_LCD_BACKLIGHT_SET  on / off
 //   TOPIC_CMD                buttonCmds[n] on each button press (not retained)
-//   TOPIC_STATE              text shown on LCD line 1
-//   TOPIC_ALARM              text shown on LCD line 2
+//   TOPIC_STATE_STATUS/FLOOR/TEMP  campo status, floor and temperature (one value each)
+//   TOPIC_ALARM              alarm text from campo, empty = no alarm
+//   TOPIC_CAMPO_STATUS       offline = show CAMPO_OFFLINE_LINE1/2 until it is online again
+// The LCD is built by lcdShowCampo():
+//   offline       CAMPO_OFFLINE_LINE1 / CAMPO_OFFLINE_LINE2
+//   alarm         <status> / <alarm text>
+//   Parado        <status> / Planta <floor>  <temp>°C
+//   otherwise     <status> / LINE2_NO_ALARM
 
 void loadMqttConfig() {
   prefs.begin("mqtt", true);
@@ -309,8 +365,31 @@ void mqttCallback(char *rawTopic, byte *payload, unsigned int len) {
   for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
   Serial.printf("MQTT %s: %s\n", t.c_str(), msg.c_str());
 
-  if (t == TOPIC_STATE)                         lcdSetLine(1, msg);
-  else if (t == TOPIC_ALARM)                    lcdSetLine(2, msg);
+  if (t == TOPIC_STATE_STATUS) {
+    msg.trim();
+    campoStatus = msg;
+    campoHasData = true;
+    lcdShowCampo();
+  } else if (t == TOPIC_STATE_FLOOR) {
+    msg.trim();
+    campoFloor = msg.isEmpty() ? -1 : msg.toInt();
+    campoHasData = true;
+    lcdShowCampo();
+  } else if (t == TOPIC_STATE_TEMP) {
+    msg.trim();
+    campoTemp = msg.isEmpty() ? NAN : msg.toFloat();
+    campoHasData = true;
+    lcdShowCampo();
+  } else if (t == TOPIC_ALARM) {
+    msg.trim();
+    campoAlarm = msg;
+    campoHasData = true;
+    lcdShowCampo();
+  } else if (t == TOPIC_CAMPO_STATUS) {
+    msg.trim();
+    campoOffline = msg.equalsIgnoreCase("offline");
+    lcdShowCampo();
+  }
   else if (t == topic(TOPIC_LCD_SET))            lcdSetText(msg);
   else if (t == topic(TOPIC_LCD_LINE1_SET))      lcdSetLine(1, msg);
   else if (t == topic(TOPIC_LCD_LINE2_SET))      lcdSetLine(2, msg);
@@ -339,8 +418,9 @@ void mqttConnect() {
   lcdShowStatus("MQTT connected");
   mqttPublish(willTopic, "online");
   mqtt.subscribe(topic(TOPIC_LCD_ALL).c_str());
-  mqtt.subscribe(TOPIC_STATE);
+  mqtt.subscribe(TOPIC_STATE_ALL);
   mqtt.subscribe(TOPIC_ALARM);
+  mqtt.subscribe(TOPIC_CAMPO_STATUS);   // after estado/alarma so a retained "offline" wins
 }
 
 void mqttStatus() {

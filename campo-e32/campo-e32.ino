@@ -12,7 +12,7 @@ const int DEAD_TIME_MS = 100;         // pause so contacts open before the other
 
 const int DHT_PIN = 4; // temp sensor
 
-const int HALL_PIN = 18;                    // HW-477 hall sensor output
+const int HALL_PIN = 27;                    // HW-477 hall sensor output
 const bool HALL_ACTIVE_LOW = true;          // A3144 pulls output LOW when a magnet is near
 const unsigned long HALL_DEBOUNCE_MS = 50;  // reading must be stable this long to count
 
@@ -25,19 +25,20 @@ const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect att
 // ---- MQTT topics ----
 #define LAB_USER                 "gareth"
 #define MQTT_DEFAULT_BASE        "lab/" LAB_USER "/campo"   // prefix for this board's topics, unless changed with mqtt:base
-#define TOPIC_ALARM              "lab/" LAB_USER "/alarma"  // shared alarm text, shown on the panel LCD (full topic)
-#define TOPIC_STATE              "lab/" LAB_USER "/estado"  // machine state, top line of the panel LCD (full topic)
+#define TOPIC_ALARM              "lab/" LAB_USER "/alarma"  // alarm text only; empty = no alarm (full topic)
+#define TOPIC_STATE              "lab/" LAB_USER "/estado"  // parent of the state sub-topics below (full topic)
+#define TOPIC_STATE_STATUS       TOPIC_STATE "/estado"      // STATE_TEXT_* below
+#define TOPIC_STATE_FLOOR        TOPIC_STATE "/planta"      // floor number
+#define TOPIC_STATE_TEMP         TOPIC_STATE "/temperatura" // deg C to 0.1, empty while unknown
 
-// Text sent to TOPIC_STATE (max 16 chars to fit the panel LCD)
+// Status values in TOPIC_STATE (max 16 chars to fit the panel LCD)
 #define STATE_TEXT_STOPPED       "Parado"
 #define STATE_TEXT_MOVING        "En movimiento"
 #define STATE_TEXT_ALARM         "Alarma"
 
-// Text sent to TOPIC_ALARM, the second LCD line (max 16 chars to fit the panel LCD)
+// Text sent to TOPIC_ALARM (max 16 chars to fit the panel LCD)
 #define ALARM_TEXT_SENSOR_FAULT  "Fallo sensor T"
 #define ALARM_TEXT_OVERTEMP      "Temp alta %.1f°C"   // printf format, filled with the temperature
-#define ALARM_TEXT_STOPPED       "Planta %d  %.0f°C"  // printf format: floor, temperature in whole degrees (shown when Parado)
-#define ALARM_TEXT_CLEAR         "Sin alarma"
 
 #define FLOOR_DEFAULT            0                    // until floor detection exists
 
@@ -60,7 +61,7 @@ int sensorFailCount = 0;
 bool sensorFaultNeedsPublish = true;
 
 bool stateNeedsPublish = true;   // republish machine state (e.g. after reconnecting)
-bool line2NeedsPublish = true;   // republish the second LCD line (e.g. after reconnecting)
+bool alarmNeedsPublish = true;   // republish alarm text (e.g. after reconnecting)
 int currentFloor = FLOOR_DEFAULT;
 
 DHT dht(DHT_PIN, DHT11);
@@ -177,9 +178,11 @@ void handleWifiCommand(const String &raw) {
 //   alarm/sensor_fault     on / off (retained): on = temp sensor not responding, relays forced OFF
 //
 // Not under mqttBase:
-//   TOPIC_ALARM            second LCD line: ALARM_TEXT_SENSOR_FAULT / ALARM_TEXT_OVERTEMP /
-//                          ALARM_TEXT_STOPPED / ALARM_TEXT_CLEAR (retained, on change)
-//   TOPIC_STATE            STATE_TEXT_STOPPED / STATE_TEXT_MOVING / STATE_TEXT_ALARM (retained, on change)
+//   TOPIC_STATE_STATUS     STATE_TEXT_STOPPED / _MOVING / _ALARM (retained, on change)
+//   TOPIC_STATE_FLOOR      floor number (retained, on change)
+//   TOPIC_STATE_TEMP       deg C to 0.1, empty while unknown (retained, on change)
+//   TOPIC_ALARM            ALARM_TEXT_SENSOR_FAULT / ALARM_TEXT_OVERTEMP while an alarm is active;
+//                          empty when clear, which also deletes the retained message (on change)
 
 String defaultMqttBase() { return MQTT_DEFAULT_BASE; }
 
@@ -267,7 +270,7 @@ void mqttConnect() {
   overTempNeedsPublish = true;
   sensorFaultNeedsPublish = true;
   stateNeedsPublish = true;
-  line2NeedsPublish = true;
+  alarmNeedsPublish = true;
 }
 
 void mqttPublishRelays() {
@@ -634,42 +637,52 @@ const char *machineState() {
   return STATE_TEXT_STOPPED;
 }
 
-// Publish the machine state when it changes (called from loop)
+// Publish each state sub-topic when its value changes (called from loop)
 void mqttPublishState() {
-  static const char *last = nullptr;
-  const char *now = machineState();
-  if (now == last && !stateNeedsPublish) return;
+  static String lastStatus, lastFloor, lastTempText;
   if (!mqtt.connected()) return;
-  if (now != last) Serial.printf("State: %s\n", now);
-  mqttPublish(TOPIC_STATE, now);
-  last = now;
+  bool all = stateNeedsPublish;   // e.g. after reconnecting
+
+  String status = machineState();
+  if (all || status != lastStatus) {
+    if (status != lastStatus) Serial.printf("State: %s\n", status.c_str());
+    mqttPublish(TOPIC_STATE_STATUS, status);
+    lastStatus = status;
+  }
+
+  String floor = String(currentFloor);
+  if (all || floor != lastFloor) {
+    mqttPublish(TOPIC_STATE_FLOOR, floor);
+    lastFloor = floor;
+  }
+
+  String temp = isnan(lastTemp) ? String("") : String(lastTemp, 1);
+  if (all || temp != lastTempText) {
+    mqttPublish(TOPIC_STATE_TEMP, temp);   // empty payload also removes the retained value
+    lastTempText = temp;
+  }
+
   stateNeedsPublish = false;
 }
 
-// Second LCD line. Sensor fault wins (without readings the temperature is unknown),
-// then over temperature; when stopped show floor and temperature.
-String line2Text() {
+// Alarm text, or empty when there is no alarm. Sensor fault wins: without readings the temperature is unknown.
+String alarmText() {
   char text[32];
-  if (sensorFault)
-    snprintf(text, sizeof(text), "%s", ALARM_TEXT_SENSOR_FAULT);
-  else if (overTemp)
-    snprintf(text, sizeof(text), ALARM_TEXT_OVERTEMP, lastTemp);
-  else if (machineState() == STATE_TEXT_STOPPED && !isnan(lastTemp))
-    snprintf(text, sizeof(text), ALARM_TEXT_STOPPED, currentFloor, lastTemp);
-  else
-    snprintf(text, sizeof(text), "%s", ALARM_TEXT_CLEAR);
+  if (sensorFault)   snprintf(text, sizeof(text), "%s", ALARM_TEXT_SENSOR_FAULT);
+  else if (overTemp) snprintf(text, sizeof(text), ALARM_TEXT_OVERTEMP, lastTemp);
+  else               text[0] = '\0';
   return text;
 }
 
-// Publish the second LCD line when its text changes (called from loop)
-void mqttPublishLine2() {
+// Publish the alarm text when it changes (called from loop)
+void mqttPublishAlarm() {
   static String last;
-  String now = line2Text();
-  if (now == last && !line2NeedsPublish) return;
+  String now = alarmText();
+  if (now == last && !alarmNeedsPublish) return;
   if (!mqtt.connected()) return;
-  mqttPublish(TOPIC_ALARM, now);
+  mqttPublish(TOPIC_ALARM, now);   // retained; empty payload removes the retained alarm
   last = now;
-  line2NeedsPublish = false;
+  alarmNeedsPublish = false;
 }
 
 void loop() {
@@ -682,5 +695,5 @@ void loop() {
   mqttPublishMagnet();
   publishSensor();
   mqttPublishState();
-  mqttPublishLine2();
+  mqttPublishAlarm();
 }
