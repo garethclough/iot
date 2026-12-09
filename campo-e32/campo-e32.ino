@@ -29,6 +29,7 @@ const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect att
 
 // Text sent to TOPIC_ALARM (max 16 chars to fit the panel LCD)
 #define ALARM_TEXT_SENSOR_FAULT  "Fallo sensor T"
+#define ALARM_TEXT_OVERTEMP      "Temp alta %.1f°C"   // printf format, filled with the temperature
 #define ALARM_TEXT_CLEAR         "Sin alarma"
 
 bool state[NUM_RELAYS] = {false, false, false, false};
@@ -163,7 +164,7 @@ void handleWifiCommand(const String &raw) {
 //   alarm/sensor_fault     on / off (retained): on = temp sensor not responding, relays forced OFF
 //
 // Not under mqttBase:
-//   TOPIC_ALARM            ALARM_TEXT_SENSOR_FAULT / ALARM_TEXT_CLEAR (retained)
+//   TOPIC_ALARM            ALARM_TEXT_SENSOR_FAULT / ALARM_TEXT_OVERTEMP / ALARM_TEXT_CLEAR (retained)
 
 String defaultMqttBase() { return MQTT_DEFAULT_BASE; }
 
@@ -397,6 +398,15 @@ void sensorMonitor() {
   checkTemperature(t);
 }
 
+// One line of alarm text for the panel. Sensor fault wins: without readings the temperature is unknown.
+void publishAlarmText() {
+  char text[32];
+  if (sensorFault)   snprintf(text, sizeof(text), "%s", ALARM_TEXT_SENSOR_FAULT);
+  else if (overTemp) snprintf(text, sizeof(text), ALARM_TEXT_OVERTEMP, lastTemp);
+  else               snprintf(text, sizeof(text), "%s", ALARM_TEXT_CLEAR);
+  mqttPublish(TOPIC_ALARM, text);
+}
+
 void publishSensor() {
   static unsigned long last = 0;
   static bool wasConnected = false;
@@ -409,15 +419,16 @@ void publishSensor() {
     mqttPublish(topic("config/temp_limit"), String(tempLimit, 1));
     tempLimitNeedsPublish = false;
   }
+  bool alarmChanged = overTempNeedsPublish || sensorFaultNeedsPublish;
   if (overTempNeedsPublish) {
     mqttPublish(topic("alarm/overtemp"), overTemp ? "on" : "off");
     overTempNeedsPublish = false;
   }
   if (sensorFaultNeedsPublish) {
     mqttPublish(topic("alarm/sensor_fault"), sensorFault ? "on" : "off");
-    mqttPublish(TOPIC_ALARM, sensorFault ? ALARM_TEXT_SENSOR_FAULT : ALARM_TEXT_CLEAR);
     sensorFaultNeedsPublish = false;
   }
+  if (alarmChanged) publishAlarmText();
 
   if (!justConnected && millis() - last < SENSOR_PUBLISH_MS) return;
   if (isnan(lastTemp)) return;
