@@ -22,7 +22,14 @@ const float TEMP_LIMIT_DEFAULT = 40.0;          // deg C: all relays OFF at or a
 const float TEMP_HYSTERESIS = 2.0;              // must cool this far below the limit before relays can go on again
 const int SENSOR_FAIL_LIMIT = 3;                // failed reads in a row before the sensor counts as faulty
 const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect attempts
-const char *MQTT_DEFAULT_BASE = "lab/gareth/campo";  // topic prefix unless overridden with mqtt:base
+// ---- MQTT topics ----
+#define LAB_USER                 "gareth"
+#define MQTT_DEFAULT_BASE        "lab/" LAB_USER "/campo"   // prefix for this board's topics, unless changed with mqtt:base
+#define TOPIC_ALARM              "lab/" LAB_USER "/alarma"  // shared alarm text, shown on the panel LCD (full topic)
+
+// Text sent to TOPIC_ALARM (max 16 chars to fit the panel LCD)
+#define ALARM_TEXT_SENSOR_FAULT  "Fallo sensor T"
+#define ALARM_TEXT_CLEAR         "Sin alarma"
 
 bool state[NUM_RELAYS] = {false, false, false, false};
 bool relayNeedsPublish[NUM_RELAYS] = {false, false, false, false};  // state changed, not yet published
@@ -154,6 +161,9 @@ void handleWifiCommand(const String &raw) {
 //   config/temp_limit      current limit (retained)
 //   alarm/overtemp         on / off (retained): on = relays forced OFF by temperature
 //   alarm/sensor_fault     on / off (retained): on = temp sensor not responding, relays forced OFF
+//
+// Not under mqttBase:
+//   TOPIC_ALARM            ALARM_TEXT_SENSOR_FAULT / ALARM_TEXT_CLEAR (retained)
 
 String defaultMqttBase() { return MQTT_DEFAULT_BASE; }
 
@@ -405,6 +415,7 @@ void publishSensor() {
   }
   if (sensorFaultNeedsPublish) {
     mqttPublish(topic("alarm/sensor_fault"), sensorFault ? "on" : "off");
+    mqttPublish(TOPIC_ALARM, sensorFault ? ALARM_TEXT_SENSOR_FAULT : ALARM_TEXT_CLEAR);
     sensorFaultNeedsPublish = false;
   }
 
