@@ -2,10 +2,15 @@
 #include <WiFi.h>
 #include <Preferences.h>
 #include <PubSubClient.h>
+#include <WebServer.h>
 
 const int relays[4] = {23, 22, 21, 19};
 const int NUM_RELAYS = sizeof(relays) / sizeof(relays[0]);
-const char relayLabels[NUM_RELAYS] = {'1','2','3','4'};
+#define RELAY_1    '1'
+#define RELAY_2    '2'
+#define RELAY_3    '3'
+#define RELAY_4    '4'
+const char relayLabels[NUM_RELAYS] = {RELAY_1, RELAY_2, RELAY_3, RELAY_4};
 // group 0 = independent; same non-zero number = mutually exclusive
 const int groups[NUM_RELAYS] = {1, 1, 2, 2};   // relays 1 & 2 exclusive (UP / DOWN), 3 & 4 exclusive (slow / fast)
 const int DEAD_TIME_MS = 100;         // pause so contacts open before the other closes
@@ -22,6 +27,8 @@ const float TEMP_LIMIT_DEFAULT = 40.0;          // deg C: all relays OFF at or a
 const float TEMP_HYSTERESIS = 2.0;              // must cool this far below the limit before relays can go on again
 const int SENSOR_FAIL_LIMIT = 3;                // failed reads in a row before the sensor counts as faulty
 const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect attempts
+
+unsigned long motorTimerStart;   // millis() when the current move started
 // ---- MQTT topics ----
 #define LAB_USER                 "gareth"
 #define MQTT_DEFAULT_BASE        "lab/" LAB_USER "/campo"   // prefix for this board's topics, unless changed with mqtt:base
@@ -30,19 +37,25 @@ const unsigned long MQTT_RETRY_MS = 5000;       // wait between MQTT connect att
 #define TOPIC_STATE_STATUS       TOPIC_STATE "/estado"      // STATE_TEXT_* below
 #define TOPIC_STATE_FLOOR        TOPIC_STATE "/planta"      // floor number
 #define TOPIC_STATE_TEMP         TOPIC_STATE "/temperatura" // deg C to 0.1, empty while unknown
+#define TOPIC_COMMAND            "lab/" LAB_USER "/cmd"  // commands from the panel (full topic)
 
 // Status values in TOPIC_STATE (max 16 chars to fit the panel LCD)
 #define STATE_TEXT_STOPPED       "Parado"
-#define STATE_TEXT_MOVING        "En movimiento"
+#define STATE_TEXT_MOVING_UP      "Subiendo"
+#define STATE_TEXT_MOVING_DOWN    "Bajando"
 #define STATE_TEXT_ALARM         "Alarma"
 
 // Text sent to TOPIC_ALARM (max 16 chars to fit the panel LCD)
-#define ALARM_TEXT_SENSOR_FAULT  "Fallo sensor T"
+#define ALARM_TEXT_SENSOR_TEMP_FAULT  "Fallo sensor T"
 #define ALARM_TEXT_OVERTEMP      "Temp alta %.1f°C"   // printf format, filled with the temperature
+#define ALARM_TEXT_SENSOR_HALL_FAULT  "Fallo sensor H"
+#define ALARM_TEXT_MOTOR_TIMEOUT    "Motor timeout"
 
 #define FLOOR_DEFAULT            0                    // until floor detection exists
+#define TIME_SLOW_MOTOR_MS       3000              // how long the slow relay is on before switching to fast
+#define MAX_MOTOR_TIME_MS        10000             // safety cut-off if the hall sensor doesn't trigger
 
-bool state[NUM_RELAYS] = {false, false, false, false};
+bool relayState[NUM_RELAYS] = {false, false, false, false};
 bool relayNeedsPublish[NUM_RELAYS] = {false, false, false, false};  // state changed, not yet published
 
 bool magnetPresent = false;      // debounced hall sensor state
@@ -60,9 +73,29 @@ bool sensorFault = true;         // relays locked off until the first good readi
 int sensorFailCount = 0;
 bool sensorFaultNeedsPublish = true;
 
+const char *stateText = STATE_TEXT_STOPPED;  // machine state, always one of STATE_TEXT_*
 bool stateNeedsPublish = true;   // republish machine state (e.g. after reconnecting)
+String alarmText = "";     // alarm text, always one of ALARM_TEXT_*
 bool alarmNeedsPublish = true;   // republish alarm text (e.g. after reconnecting)
 int currentFloor = FLOOR_DEFAULT;
+bool alarmActive = false;
+int magnetCount = 0;   // how many times the hall sensor has been triggered since the last move started
+
+
+enum MotorState {
+    STOPPED,
+    SLOW,
+    FAST,
+};
+
+enum MotorDirection {
+    NONE,
+    UP,
+    DOWN,
+};
+
+MotorState currentMotorState = STOPPED;
+MotorDirection currentMotorDirection = NONE;
 
 DHT dht(DHT_PIN, DHT11);
 
@@ -125,6 +158,7 @@ void wifiMonitor() {
   if (s == last) return;
   if (s == WL_CONNECTED) {
     Serial.printf("WiFi connected  IP: %s\n", WiFi.localIP().toString().c_str());
+    Serial.printf("Web page: http://%s/\n", WiFi.localIP().toString().c_str());
   } else if (last == WL_CONNECTED) {
     Serial.println("WiFi disconnected");
   } else if (s == WL_NO_SSID_AVAIL) {
@@ -178,7 +212,7 @@ void handleWifiCommand(const String &raw) {
 //   alarm/sensor_fault     on / off (retained): on = temp sensor not responding, relays forced OFF
 //
 // Not under mqttBase:
-//   TOPIC_STATE_STATUS     STATE_TEXT_STOPPED / _MOVING / _ALARM (retained, on change)
+//   TOPIC_STATE_STATUS     STATE_TEXT_STOPPED / _MOVING_UP / _MOVING_DOWN / _ALARM (retained, on change)
 //   TOPIC_STATE_FLOOR      floor number (retained, on change)
 //   TOPIC_STATE_TEMP       deg C to 0.1, empty while unknown (retained, on change)
 //   TOPIC_ALARM            ALARM_TEXT_SENSOR_FAULT / ALARM_TEXT_OVERTEMP while an alarm is active;
@@ -235,6 +269,12 @@ void mqttCallback(char *rawTopic, byte *payload, unsigned int len) {
     return;
   }
 
+  if (t == TOPIC_COMMAND) {
+    Serial.printf("MQTT %s: %s\n", t.c_str(), msg.c_str());
+    handleCommand("command:" + msg);
+    return;
+  }
+
   // expect <base>/relay/<target>/set
   String prefix = mqttBase + "/relay/";
   if (!t.startsWith(prefix) || !t.endsWith("/set")) return;
@@ -264,6 +304,7 @@ void mqttConnect() {
   mqttPublish(willTopic, "online");
   mqtt.subscribe(topic("relay/+/set").c_str());
   mqtt.subscribe(topic("config/temp_limit/set").c_str());
+  mqtt.subscribe(TOPIC_COMMAND);   // commands from the panel
   for (int i = 0; i < NUM_RELAYS; i++) relayNeedsPublish[i] = true;  // publish current states
   magnetNeedsPublish = true;
   tempLimitNeedsPublish = true;
@@ -278,7 +319,7 @@ void mqttPublishRelays() {
   for (int i = 0; i < NUM_RELAYS; i++) {
     if (!relayNeedsPublish[i]) continue;
     String t = mqttBase + "/relay/" + relayLabels[i] + "/state";
-    mqttPublish(t, state[i] ? "on" : "off");
+    mqttPublish(t, relayState[i] ? "on" : "off");
     relayNeedsPublish[i] = false;
   }
 }
@@ -374,7 +415,9 @@ void checkTemperature(float t) {
   if (!overTemp && t >= tempLimit) {
     overTemp = true;
     overTempNeedsPublish = true;
-    allOff();
+    char text[32];
+    snprintf(text, sizeof(text), ALARM_TEXT_OVERTEMP, t);
+    setAlarm(text);
     Serial.printf("TEMPERATURE WARNING: %.1f C >= limit %.1f C, all relays OFF\n", t, tempLimit);
   } else if (overTemp && t < tempLimit - TEMP_HYSTERESIS) {
     overTemp = false;
@@ -384,7 +427,7 @@ void checkTemperature(float t) {
 }
 
 // Read the DHT11 regardless of MQTT so the temperature cut-off always works (called from loop)
-void sensorMonitor() {
+void temperatureMonitor() {
   static unsigned long lastRead = 0;
   static bool firstRead = true;
   if (!firstRead && millis() - lastRead < SENSOR_READ_MS) return;
@@ -398,10 +441,10 @@ void sensorMonitor() {
       sensorFailCount++;
       Serial.println("DHT11 read failed");
       if (sensorFailCount == SENSOR_FAIL_LIMIT) {
-        allOff();
         sensorFault = true;
         sensorFaultNeedsPublish = true;
         lastTemp = lastHumidity = NAN;
+        setAlarm(ALARM_TEXT_SENSOR_TEMP_FAULT);
         Serial.println("TEMPERATURE SENSOR FAULT: all relays OFF until it responds");
       }
     }
@@ -465,7 +508,7 @@ bool readHallRaw() {
 }
 
 // Debounce the hall sensor and report changes (called from loop)
-void hallMonitor() {
+bool hallMonitor() {
   bool raw = readHallRaw();
   if (raw != hallLastRaw) {
     hallLastRaw = raw;
@@ -476,6 +519,7 @@ void hallMonitor() {
     magnetNeedsPublish = true;
     Serial.printf("Magnet %s\n", magnetPresent ? "present" : "absent");
   }
+  return magnetPresent;
 }
 
 void mqttPublishMagnet() {
@@ -490,13 +534,13 @@ void rawRelayOn(int index)  {
   int pin = relays[index];
   pinMode(pin, OUTPUT);
   digitalWrite(pin, LOW);
-  state[index] = true;
+  relayState[index] = true;
   relayNeedsPublish[index] = true;
 }
 void rawRelayOff(int index) {
   int pin = relays[index];
   pinMode(pin, INPUT);
-  state[index] = false;
+  relayState[index] = false;
   relayNeedsPublish[index] = true;
 }
 void allOff() { for (int i = 0; i < NUM_RELAYS; i++) rawRelayOff(i); }
@@ -506,7 +550,7 @@ void setRelay(int i, bool on) {
   if (groups[i] != 0) {
     bool switched = false;
     for (int j = 0; j < NUM_RELAYS; j++) {
-      if (j != i && groups[j] == groups[i] && state[j]) {
+      if (j != i && groups[j] == groups[i] && relayState[j]) {
         rawRelayOff(j);
         switched = true;
         Serial.printf("Relay %c OFF (interlock)\n", relayLabels[j]);
@@ -515,6 +559,13 @@ void setRelay(int i, bool on) {
     if (switched) delay(DEAD_TIME_MS);
   }
   rawRelayOn(i);
+}
+
+void setRelayByLabel(char label, bool on) {
+  for (int i = 0; i < NUM_RELAYS; i++) {
+    if (relayLabels[i] == label) { setRelay(i, on); return; }
+  }
+  Serial.printf("No relay with label '%c'\n", label);
 }
 
 // ---------- Commands ----------
@@ -542,6 +593,48 @@ void help() {
   Serial.println("  mqtt:clear");
 }
 
+void handlePanelCommand(const String &cmd) {
+  if (cmd.isEmpty()) return;          // our own clear (below) echoing back
+  mqttPublish(TOPIC_COMMAND, "");     // empty retained payload deletes the command from the broker
+  if (cmd == "alarm-acknowledged") {
+    Serial.println("Alarm acknowledged");
+    clearAlarm();
+    return;
+  }
+  if (alarmActive) {
+    Serial.println("Ignoring command while alarm active");
+    return;
+  }
+  if (cmd == "floor-0") {
+    Serial.println("Floor 0 pressed");
+    if (currentFloor == 0) return;
+    currentMotorDirection = DOWN;
+    currentMotorState = SLOW;
+    motorTimerStart = millis();
+    setRelayByLabel(RELAY_3, true);  // Slow relay on
+    delay(100);  // give the slow relay time to close before the fast relay is switched on
+    setRelayByLabel(RELAY_2, true); // Down relay on
+    stateText = STATE_TEXT_MOVING_DOWN;
+    stateNeedsPublish = true;
+    magnetCount = 0;
+    return;
+  }
+  if (cmd == "floor-1") {
+    Serial.println("Floor 1 pressed");
+    if (currentFloor == 1) return;
+    currentMotorDirection = UP;
+    currentMotorState = SLOW;
+    motorTimerStart = millis();
+    setRelayByLabel(RELAY_3, true);  // Slow relay on
+    delay(100);  // give the slow relay time to close before the fast relay is switched on
+    setRelayByLabel(RELAY_1, true); // UP relay on
+    stateText = STATE_TEXT_MOVING_UP;
+    stateNeedsPublish = true;
+    magnetCount = 0;
+    return;
+  }
+}
+
 void handleCommand(String cmd) {
   cmd.trim();
   if (cmd.length() >= 5 && cmd.substring(0, 5).equalsIgnoreCase("wifi:")) {
@@ -564,6 +657,7 @@ void handleCommand(String cmd) {
     Serial.printf("Magnet %s\n", magnetPresent ? "present" : "absent");
     return;
   }
+  if (cmd.startsWith("command:")) { handlePanelCommand(cmd.substring(8)); return; }
 
   // expect relay:<target>:<action>
   int a = cmd.indexOf(':');
@@ -581,6 +675,7 @@ void handleCommand(String cmd) {
      if (on) { Serial.println("relay:all:on not allowed"); return; }
     allOff();
     Serial.println("All OFF");
+    stateNeedsPublish = true;
     return;
   }
 
@@ -622,6 +717,7 @@ void setup() {
   mqtt.setServer(mqttHost.c_str(), mqttPort);
   mqtt.setCallback(mqttCallback);
   if (!wifiSsid.isEmpty()) wifiConnect();
+  webSetup();
 }
 
 void serialEvent() {
@@ -630,54 +726,34 @@ void serialEvent() {
   }
 }
 
-// Alarm beats everything; moving = UP or DOWN relay on (relays 3/4 only set the speed)
-const char *machineState() {
-  if (overTemp || sensorFault) return STATE_TEXT_ALARM;
-  if (state[0] || state[1])    return STATE_TEXT_MOVING;
-  return STATE_TEXT_STOPPED;
-}
-
-// Publish each state sub-topic when its value changes (called from loop)
+// Publish each state sub-topic
 void mqttPublishState() {
-  static String lastStatus, lastFloor, lastTempText;
+  static String lastFloor, lastTempText;
   if (!mqtt.connected()) return;
-  bool all = stateNeedsPublish;   // e.g. after reconnecting
 
-  String status = machineState();
-  if (all || status != lastStatus) {
-    if (status != lastStatus) Serial.printf("State: %s\n", status.c_str());
-    mqttPublish(TOPIC_STATE_STATUS, status);
-    lastStatus = status;
+  if (stateNeedsPublish) {
+    mqttPublish(TOPIC_STATE_STATUS, stateText);
   }
 
   String floor = String(currentFloor);
-  if (all || floor != lastFloor) {
+  if (stateNeedsPublish || floor != lastFloor) {
     mqttPublish(TOPIC_STATE_FLOOR, floor);
     lastFloor = floor;
   }
 
   String temp = isnan(lastTemp) ? String("") : String(lastTemp, 1);
-  if (all || temp != lastTempText) {
-    mqttPublish(TOPIC_STATE_TEMP, temp);   // empty payload also removes the retained value
+  if (stateNeedsPublish || temp != lastTempText) {
+    mqttPublish(TOPIC_STATE_TEMP, temp);
     lastTempText = temp;
   }
 
   stateNeedsPublish = false;
 }
 
-// Alarm text, or empty when there is no alarm. Sensor fault wins: without readings the temperature is unknown.
-String alarmText() {
-  char text[32];
-  if (sensorFault)   snprintf(text, sizeof(text), "%s", ALARM_TEXT_SENSOR_FAULT);
-  else if (overTemp) snprintf(text, sizeof(text), ALARM_TEXT_OVERTEMP, lastTemp);
-  else               text[0] = '\0';
-  return text;
-}
-
 // Publish the alarm text when it changes (called from loop)
 void mqttPublishAlarm() {
   static String last;
-  String now = alarmText();
+  String now = alarmText;
   if (now == last && !alarmNeedsPublish) return;
   if (!mqtt.connected()) return;
   mqttPublish(TOPIC_ALARM, now);   // retained; empty payload removes the retained alarm
@@ -685,13 +761,173 @@ void mqttPublishAlarm() {
   alarmNeedsPublish = false;
 }
 
+void clearAlarm() {
+  if (!alarmActive) return;
+  Serial.println("Clearing alarm");
+  alarmActive = false;
+  alarmText = "";
+  stateText = STATE_TEXT_STOPPED;
+  stateNeedsPublish = true;
+  alarmNeedsPublish = true;
+}
+
+void setAlarm(const String &text) {
+  allOff();
+  alarmActive = true;
+  currentMotorState = STOPPED;
+  currentMotorDirection = NONE;
+  stateText = STATE_TEXT_ALARM;
+  alarmText = text;
+  stateNeedsPublish = true;
+  Serial.printf("ALARM: %s\n", text.c_str());
+  alarmNeedsPublish = true;
+}
+
+// ---------- Web page ----------
+// GET  /        page with temperature, state and the panel's buttons
+// GET  /status  JSON: {"temp":23.1,"status":"Parado","floor":0,"alarm":""}  (temp null while unknown)
+// POST /cmd?c=<floor-0|floor-1|alarm-acknowledged>  same as the panel's buttons
+
+WebServer web(80);
+
+const char WEB_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Campo</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:420px;margin:2em auto;padding:0 1em;color:#222}
+h1{font-size:1.4em}
+.row{display:flex;justify-content:space-between;padding:.6em 0;border-bottom:1px solid #ddd;font-size:1.2em}
+.row b{font-weight:600}
+#alarmRow{color:#b00020;display:none}
+.buttons{display:grid;gap:.6em;margin-top:1.5em}
+button{font-size:1.1em;padding:.8em;border:0;border-radius:6px;background:#1565c0;color:#fff;cursor:pointer}
+button.ack{background:#b00020}
+button:disabled{opacity:.5}
+#msg{min-height:1.2em;margin-top:1em;color:#555}
+</style></head><body>
+<h1>Campo</h1>
+<div class="row"><span>Temperatura</span><b id="temp">--</b></div>
+<div class="row"><span>Estado</span><b id="status">--</b></div>
+<div class="row"><span>Planta</span><b id="floor">--</b></div>
+<div class="row" id="alarmRow"><span>Alarma</span><b id="alarm"></b></div>
+<div class="buttons">
+<button onclick="send('floor-0')">Planta 0</button>
+<button onclick="send('floor-1')">Planta 1</button>
+<button class="ack" onclick="send('alarm-acknowledged')">Reconocer alarma</button>
+</div>
+<div id="msg"></div>
+<script>
+async function refresh(){
+  try{
+    const s=await (await fetch('/status')).json();
+    document.getElementById('temp').textContent=s.temp===null?'--':s.temp.toFixed(1)+' °C';
+    document.getElementById('status').textContent=s.status;
+    document.getElementById('floor').textContent=s.floor;
+    document.getElementById('alarm').textContent=s.alarm;
+    document.getElementById('alarmRow').style.display=s.alarm?'flex':'none';
+    document.getElementById('msg').textContent='';
+  }catch(e){document.getElementById('msg').textContent='Sin conexión';}
+}
+async function send(c){
+  try{await fetch('/cmd?c='+encodeURIComponent(c),{method:'POST'});}catch(e){}
+  refresh();
+}
+refresh();setInterval(refresh,1000);
+</script></body></html>)HTML";
+
+String jsonString(const String &s) {
+  String out = "\"";
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+void webStatus() {
+  String json = "{\"temp\":";
+  json += isnan(lastTemp) ? String("null") : String(lastTemp, 1);
+  json += ",\"status\":" + jsonString(stateText);
+  json += ",\"floor\":" + String(currentFloor);
+  json += ",\"alarm\":" + jsonString(alarmText);
+  json += "}";
+  web.send(200, "application/json", json);
+}
+
+void webCommand() {
+  String c = web.arg("c");
+  if (c != "floor-0" && c != "floor-1" && c != "alarm-acknowledged") {
+    web.send(400, "text/plain", "unknown command");
+    return;
+  }
+  Serial.printf("Web: %s\n", c.c_str());
+  handlePanelCommand(c);
+  web.send(200, "text/plain", "ok");
+}
+
+void webSetup() {
+  web.on("/", HTTP_GET, []() { web.send_P(200, "text/html", WEB_PAGE); });
+  web.on("/status", HTTP_GET, webStatus);
+  web.on("/cmd", HTTP_POST, webCommand);
+  web.onNotFound([]() { web.send(404, "text/plain", "not found"); });
+  web.begin();
+}
+
 void loop() {
-  sensorMonitor();
+  static bool lastMagnetDetected = false;
+
+  web.handleClient();
+
+  temperatureMonitor();
   wifiMonitor();
   mqttConnect();
   mqtt.loop();
   mqttPublishRelays();
-  hallMonitor();
+
+  bool newMagnetDetected = false;
+  bool magnetDetected = hallMonitor();
+  if (magnetDetected && !lastMagnetDetected) {
+    newMagnetDetected = true;
+    magnetCount++;
+    Serial.println("Magnet detected: count = " + String(magnetCount));
+  }
+  lastMagnetDetected = magnetDetected;
+
+  // Motor state machine
+  if (currentMotorState != STOPPED) {
+    unsigned long elapsed = millis() - motorTimerStart;
+    if (elapsed >= MAX_MOTOR_TIME_MS) {
+      Serial.println("Motor timeout: stopping");
+      setAlarm(ALARM_TEXT_MOTOR_TIMEOUT);
+    } else {
+      if (newMagnetDetected && magnetCount == 1) {
+        if (currentMotorState == FAST) {
+          Serial.println("Magnet detected: stopping fast relay");
+          setRelayByLabel(RELAY_4, false);
+          delay(100);
+          setRelayByLabel(RELAY_3, true);
+          currentMotorState = SLOW;
+        }
+      } else if (newMagnetDetected && magnetCount == 2) {
+        allOff();
+        currentMotorState = STOPPED;
+        if (currentMotorDirection == UP) currentFloor++;
+        else if (currentMotorDirection == DOWN) currentFloor--;
+        currentMotorDirection = NONE;
+        stateText = STATE_TEXT_STOPPED;
+        stateNeedsPublish = true;
+        magnetCount = 0;
+      } else if (currentMotorState == SLOW && elapsed >= TIME_SLOW_MOTOR_MS && magnetCount == 0) {
+        Serial.println("Switching to fast relay");
+        setRelayByLabel(RELAY_3, false);  // slow relay off
+        delay(100);  // give the slow relay time to open before the fast relay is switched on
+        setRelayByLabel(RELAY_4, true);   // fast relay on
+        currentMotorState = FAST;
+      }
+    }
+  }
   mqttPublishMagnet();
   publishSensor();
   mqttPublishState();

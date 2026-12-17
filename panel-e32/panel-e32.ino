@@ -265,12 +265,10 @@ void lcdShowCampo() {
     char buf[32];
     if (!campoAlarm.isEmpty()) {
       line2 = campoAlarm;
-    } else if (campoStatus == CAMPO_STATUS_STOPPED) {
+    } else {
       if (isnan(campoTemp)) snprintf(buf, sizeof(buf), LINE2_STOPPED_NO_TEMP, campoFloor);
       else                  snprintf(buf, sizeof(buf), LINE2_STOPPED, campoFloor, campoTemp);
       line2 = buf;
-    } else {
-      line2 = LINE2_NO_ALARM;
     }
   }
   lcdWriteLine(0, line1);
@@ -417,6 +415,7 @@ void mqttConnect() {
   Serial.printf("MQTT connected, topics under %s/\n", mqttBase.c_str());
   lcdShowStatus("MQTT connected");
   mqttPublish(willTopic, "online");
+  mqttPublish(TOPIC_CMD, "");   // empty retained payload deletes any command left on the broker
   mqtt.subscribe(topic(TOPIC_LCD_ALL).c_str());
   mqtt.subscribe(TOPIC_STATE_ALL);
   mqtt.subscribe(TOPIC_ALARM);
